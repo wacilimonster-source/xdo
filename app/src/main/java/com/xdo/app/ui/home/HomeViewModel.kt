@@ -14,6 +14,7 @@ import com.xdo.app.data.DownloadRecord
 import com.xdo.app.data.RecordStatus
 import com.xdo.app.dl.AppHolder
 import com.xdo.app.net.RecordResolver
+import com.xdo.app.net.TweetResolveCache
 import com.xdo.app.util.TweetLink
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -93,17 +94,18 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             val canonicalUrl = "https://x.com/i/status/$tweetId"
-            // B27：查重与插入互斥，两个协程不会同时查到 null；
-            // D-01：按 tweetId 查（走唯一索引），插入用 IGNORE——即使绕过了这把锁，
-            // 数据库唯一索引也保证不会出现第二条同推文记录
-            val (record, existed) = shareMutex.withLock {
-                val existing = dao.findByTweetId(tweetId)
-                if (existing != null) {
-                    existing to true
+            // B27：查重与插入互斥，两个协程不会同时查到空；
+            // D-01 / 多视频（v3）：按 tweetId 查全部记录，唯一索引为 (tweetId, videoIndex)
+            val (existingList, createdNew) = shareMutex.withLock {
+                val existing = dao.findAllByTweetId(tweetId)
+                if (existing.isNotEmpty()) {
+                    existing to false
                 } else {
                     val rec = DownloadRecord(
                         sourceUrl = canonicalUrl,
                         tweetId = tweetId,
+                        videoIndex = 0,
+                        videoCount = 1,
                         authorName = "",
                         handle = "",
                         text = "",
@@ -123,28 +125,50 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                     )
                     val newId = dao.insertIfAbsent(rec)
                     if (newId > 0) {
-                        rec.copy(id = newId) to false
+                        listOf(rec.copy(id = newId)) to true
                     } else {
                         // 唯一索引冲突：别处刚插入了同一推文（理论上锁已排除，这里兜底）
-                        val dup = dao.findByTweetId(tweetId)
-                            ?: return@launch _snack.emit("记录创建失败，请重试")
-                        dup to true
+                        val dup = dao.findAllByTweetId(tweetId)
+                        if (dup.isEmpty()) return@launch _snack.emit("记录创建失败，请重试")
+                        dup to false
                     }
                 }
             }
-            when {
-                // B02：已完成的记录不再重新解析/重置状态（旧逻辑会把 DONE 打回 READY 并引发重复下载）
-                existed && record.status == RecordStatus.DONE ->
-                    _snack.emit("该视频已下载过，可在记录中查看")
-                existed && record.status == RecordStatus.DOWNLOADING ->
-                    _snack.emit("该视频正在下载中")
-                existed && record.status == RecordStatus.PAUSED ->
-                    _snack.emit("该视频已暂停，可在记录中继续")
-                // PARSING：解析已在进行（或启动对账后待重试），只导航不重复发起
-                existed && record.status == RecordStatus.PARSING -> _pendingResolve.value = record.id
-                else -> {
-                    _pendingResolve.value = record.id
-                    resolve(record.id)
+            val first = existingList.first()
+            if (createdNew) {
+                _pendingResolve.value = first.id
+                resolve(first.id)
+                return@launch
+            }
+            val totalVideos = maxOf(
+                existingList.maxOf { it.videoCount },
+                TweetResolveCache.get(tweetId)?.videos?.size ?: 1,
+            )
+            if (totalVideos > 1) {
+                val doneCount = existingList.count { it.status == RecordStatus.DONE }
+                if (doneCount >= totalVideos) {
+                    _snack.emit("该推文的全部 $totalVideos 个视频已下载过，可在记录中查看")
+                } else {
+                    _pendingResolve.value = first.id
+                    if (first.status == RecordStatus.READY || first.status == RecordStatus.FAILED) {
+                        resolve(first.id)
+                    }
+                }
+            } else {
+                when (first.status) {
+                    // B02：已完成的记录不再重新解析/重置状态（旧逻辑会把 DONE 打回 READY 并引发重复下载）
+                    RecordStatus.DONE ->
+                        _snack.emit("该视频已下载过，可在记录中查看")
+                    RecordStatus.DOWNLOADING ->
+                        _snack.emit("该视频正在下载中")
+                    RecordStatus.PAUSED ->
+                        _snack.emit("该视频已暂停，可在记录中继续")
+                    // PARSING：解析已在进行（或启动对账后待重试），只导航不重复发起
+                    RecordStatus.PARSING -> _pendingResolve.value = first.id
+                    else -> {
+                        _pendingResolve.value = first.id
+                        resolve(first.id)
+                    }
                 }
             }
         }

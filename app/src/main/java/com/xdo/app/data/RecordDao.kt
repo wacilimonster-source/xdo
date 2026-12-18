@@ -22,11 +22,19 @@ interface RecordDao {
     suspend fun count(): Int
 
     /**
-     * D-01：按推文 ID 查重（走唯一索引）。
-     * 原来按 sourceUrl 查，老版本存的链接格式不统一（x.com / twitter.com / 带参数）时会查不到，
-     * 同一推文被再插一条；tweetId 才是稳定的业务主键。
+     * D-01 / 多视频（v3）：按推文 ID 查该推文下的所有视频记录（按 videoIndex 升序）。
      */
-    @Query("SELECT * FROM records WHERE tweetId = :tweetId LIMIT 1")
+    @Query("SELECT * FROM records WHERE tweetId = :tweetId ORDER BY videoIndex ASC")
+    suspend fun findAllByTweetId(tweetId: String): List<DownloadRecord>
+
+    @Query("SELECT * FROM records WHERE tweetId = :tweetId ORDER BY videoIndex ASC")
+    fun observeByTweetId(tweetId: String): Flow<List<DownloadRecord>>
+
+    @Query("SELECT * FROM records WHERE tweetId = :tweetId AND videoIndex = :videoIndex LIMIT 1")
+    suspend fun findByTweetAndIndex(tweetId: String, videoIndex: Int): DownloadRecord?
+
+    /** 兼容单条查询（返回该推文序号最小的一条） */
+    @Query("SELECT * FROM records WHERE tweetId = :tweetId ORDER BY videoIndex ASC LIMIT 1")
     suspend fun findByTweetId(tweetId: String): DownloadRecord?
 
     @Query("SELECT * FROM records WHERE status = :status")
@@ -66,7 +74,7 @@ interface RecordDao {
         """UPDATE records SET
             authorName = :authorName, handle = :handle, text = :text,
             posterUrl = :posterUrl, durationMs = :durationMs, variantsJson = :variantsJson,
-            status = :status, errorMsg = :errorMsg
+            videoCount = :videoCount, status = :status, errorMsg = :errorMsg
         WHERE id = :id AND status IN (:allowed)"""
     )
     suspend fun applyResolveResult(
@@ -77,6 +85,7 @@ interface RecordDao {
         posterUrl: String?,
         durationMs: Long?,
         variantsJson: String,
+        videoCount: Int,
         status: Int,
         errorMsg: String?,
         allowed: List<Int>,

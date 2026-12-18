@@ -31,8 +31,24 @@ val MIGRATION_1_2 = object : Migration(1, 2) {
     }
 }
 
+/**
+ * 多视频支持：v2 → v3
+ * - 新增 videoIndex（默认 0）与 videoCount（默认 1）；
+ * - 唯一索引由 (tweetId) 升级为 (tweetId, videoIndex)，支持同一推文保存多个视频。
+ */
+val MIGRATION_2_3 = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `records` ADD COLUMN `videoIndex` INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE `records` ADD COLUMN `videoCount` INTEGER NOT NULL DEFAULT 1")
+        db.execSQL("DROP INDEX IF EXISTS `index_records_tweetId`")
+        db.execSQL(
+            "CREATE UNIQUE INDEX IF NOT EXISTS `index_records_tweetId_videoIndex` ON `records` (`tweetId`, `videoIndex`)"
+        )
+    }
+}
+
 /** 全部迁移，按版本顺序 */
-val ALL_MIGRATIONS = arrayOf(MIGRATION_1_2)
+val ALL_MIGRATIONS = arrayOf(MIGRATION_1_2, MIGRATION_2_3)
 
 /**
  * 去重：对每个 tweetId，用子查询挑出「最该保留」的那一条的 id，其余删除。

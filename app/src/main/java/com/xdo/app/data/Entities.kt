@@ -1,5 +1,6 @@
 package com.xdo.app.data
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -26,15 +27,15 @@ data class QualityOption(
 )
 
 /**
- * D-01（DB v2）索引：
- * - tweetId 唯一：一条推文只有一条记录，并发分享也不会插出重复行；
+ * D-01（DB v2）/ 多视频（DB v3）索引：
+ * - (tweetId, videoIndex) 唯一：同一推文的第 N 个视频只有一条记录，并发分享也不会插出重复行；
  * - status：启动对账按状态查；createdAt：首页按时间倒序。
  * 改动这里的索引必须同步写迁移（见 Migrations.kt），索引名用 Room 默认名。
  */
 @Entity(
     tableName = "records",
     indices = [
-        Index(value = ["tweetId"], unique = true),
+        Index(value = ["tweetId", "videoIndex"], unique = true),
         Index(value = ["status"]),
         Index(value = ["createdAt"]),
     ],
@@ -43,6 +44,12 @@ data class DownloadRecord(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val sourceUrl: String,
     val tweetId: String,
+    /** 该记录对应推文内的第几个视频（0 起）；单视频推文恒为 0 */
+    @ColumnInfo(defaultValue = "0")
+    val videoIndex: Int = 0,
+    /** 该推文包含的视频总数；单视频推文恒为 1 */
+    @ColumnInfo(defaultValue = "1")
+    val videoCount: Int = 1,
     val authorName: String,
     val handle: String,
     val text: String,

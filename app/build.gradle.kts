@@ -177,8 +177,9 @@ dependencies {
     // 图片加载
     implementation(libs.coil.compose)
 
-    // 单元测试（B36：TweetLink / 播放列表解析 / 文件名等纯逻辑覆盖）
+    // 单元测试（B36：TweetLink / 播放列表解析 / 文件名 / JSON 解析等纯逻辑覆盖）
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 
     // D-01：仪器测试（数据库迁移需要真实 SQLite，跑在设备/模拟器上）
     androidTestImplementation("androidx.test.ext:junit:1.1.5")

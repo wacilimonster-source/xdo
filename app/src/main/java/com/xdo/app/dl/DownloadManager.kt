@@ -299,7 +299,8 @@ class DownloadManager(
                     setFailed(rec, "该记录由旧版本解析，缺少音轨信息；请检查网络后重新解析再下载")
                     return
                 }
-                val match = QualityMatch.pick(fresh.qualities, rec.chosenLabel, url)
+                val freshVideo = fresh.videos.getOrNull(rec.videoIndex) ?: fresh.videos.firstOrNull()
+                val match = freshVideo?.let { QualityMatch.pick(it.qualities, rec.chosenLabel, url) }
                 if (match == null) {
                     setFailed(rec, "该视频的清晰度已变化，请重新解析后重新选择")
                     return
@@ -312,7 +313,7 @@ class DownloadManager(
                 effective = cur.copy(
                     chosenLabel = match.label,
                     chosenUrl = url,
-                    variantsJson = VariantsJson.encode(fresh.qualities),
+                    variantsJson = VariantsJson.encode(freshVideo.qualities),
                 )
             }
 
@@ -633,10 +634,12 @@ class DownloadManager(
     }
 }
 
-internal fun DownloadRecord.titleForNotif(): String =
-    text.take(18).ifBlank { "X 视频" }
+internal fun DownloadRecord.titleForNotif(): String {
+    val base = text.take(18).ifBlank { "X 视频" }
+    return if (videoCount > 1) "$base (${videoIndex + 1}/$videoCount)" else base
+}
 
-/** 相册文件名：取帖子内容前 20 字符（去非法字符），追加清晰度后缀 */
+/** 相册文件名：取帖子内容前 20 字符（去非法字符），多视频追加 _P1/_P2，追加清晰度后缀 */
 internal fun DownloadRecord.fileName(): String {
     val base = text
         .replace(Regex("[\\\\/:*?\"<>|\\r\\n]"), " ")
@@ -644,8 +647,9 @@ internal fun DownloadRecord.fileName(): String {
         .trim()
         .take(20)
         .ifBlank { handle.ifBlank { "X视频" } }
+    val part = if (videoCount > 1) "_P${videoIndex + 1}" else ""
     val q = chosenLabel?.replace("·", "-")?.replace(" ", "") ?: ""
-    return if (q.isBlank()) "$base.mp4" else "${base}_$q.mp4"
+    return if (q.isBlank()) "$base$part.mp4" else "$base${part}_$q.mp4"
 }
 
 class AppHolder {

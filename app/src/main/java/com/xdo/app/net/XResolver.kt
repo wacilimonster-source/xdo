@@ -12,15 +12,26 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
+data class ResolvedVideo(
+    val index: Int,
+    val posterUrl: String?,
+    val durationMs: Long?,
+    val qualities: List<QualityOption>,
+)
+
 sealed class ResolveResult {
     data class Success(
         val authorName: String,
         val handle: String,
         val text: String,
-        val posterUrl: String?,
-        val durationMs: Long?,
-        val qualities: List<QualityOption>,
-    ) : ResolveResult()
+        val videos: List<ResolvedVideo>,
+        /** true 表示主推文本身无视频，视频来自该推文引用的推文 */
+        val fromQuote: Boolean = false,
+    ) : ResolveResult() {
+        val posterUrl: String? get() = videos.firstOrNull()?.posterUrl
+        val durationMs: Long? get() = videos.firstOrNull()?.durationMs
+        val qualities: List<QualityOption> get() = videos.firstOrNull()?.qualities ?: emptyList()
+    }
 
     data class Failure(val message: String) : ResolveResult()
 }
@@ -62,7 +73,7 @@ object XResolver {
     private const val FALLBACK_TIMEOUT_MS = 6_000L
 
     /** 主通道结果：Ok=成功；NoVideo=数据完好但无视频（可信，不试备用）；Blocked=被拦截/异常（试备用） */
-    private sealed class PrimaryResult {
+    internal sealed class PrimaryResult {
         data class Ok(val r: ResolveResult.Success) : PrimaryResult()
         object NoVideo : PrimaryResult()
         object Blocked : PrimaryResult()
@@ -122,40 +133,7 @@ object XResolver {
                 val body = resp.body ?: return PrimaryResult.Blocked
                 val text = safeRead(body)
                 if (text.isBlank()) return PrimaryResult.Blocked
-                val json = JSONObject(text)
-                if (json.has("error")) return PrimaryResult.Blocked
-                // X 对匿名/受限访问返回 {"__typename":"Tweet","tombstone":{}}，不含内容。
-                if (json.has("tombstone")) return PrimaryResult.Blocked
-                // B17：errors 数组（{"errors":[...]}）等异常结构也是被拦截，不是「无视频」
-                if (json.has("errors")) return PrimaryResult.Blocked
-                val typename = json.optString("__typename", "")
-                if (typename.isNotBlank() && !typename.equals("tweet", ignoreCase = true)) {
-                    return PrimaryResult.Blocked
-                }
-                val video = json.optJSONObject("video")
-                if (video == null) {
-                    // 只有确认为正常 Tweet 结构（有 text/user 字段）才判定「确实无视频」；
-                    // 其余异常结构（TweetUnavailable、空对象等）视为被拦截 → 走备用通道
-                    val hasTweetShape = json.has("text") || json.has("user")
-                    return if (hasTweetShape) PrimaryResult.NoVideo else PrimaryResult.Blocked
-                }
-                val posterUrl = video.optString("poster").takeIf { it.isNotBlank() }
-                val durationMs = video.optLong("durationMs").takeIf { it > 0 }
-                val variants = video.optJSONArray("variants")
-                    ?: return PrimaryResult.Blocked // video 对象存在但无 variants：结构异常，交备用通道
-                val qualities = parseVariants(variants, deadline)
-                if (qualities.isEmpty()) return PrimaryResult.NoVideo
-                val user = json.optJSONObject("user")
-                return PrimaryResult.Ok(
-                    ResolveResult.Success(
-                        authorName = user?.optString("name", "未知用户") ?: "未知用户",
-                        handle = user?.optString("screen_name", "") ?: "",
-                        text = json.optString("text", "").take(120),
-                        posterUrl = posterUrl,
-                        durationMs = durationMs,
-                        qualities = qualities,
-                    )
-                )
+                return parseSyndicationJson(JSONObject(text), deadline)
             }
         } catch (e: Exception) {
             // 网络类异常视为通道不可用，交给备用通道再试一次
@@ -163,8 +141,106 @@ object XResolver {
         }
     }
 
+    /**
+     * 解析 Syndication 推文 JSON：
+     * 1) 优先从主推文 mediaDetails 提取全部视频/GIF，其次回退顶层 video 字段；
+     * 2) 主推文无视频时，继续检查 quoted_tweet（引用推文）中的视频；
+     * 3) 异常结构（tombstone/error/errors/非 Tweet）返回 Blocked 交给备用通道。
+     */
+    internal fun parseSyndicationJson(json: JSONObject, deadline: Long): PrimaryResult {
+        if (json.has("error")) return PrimaryResult.Blocked
+        // X 对匿名/受限访问返回 {"__typename":"Tweet","tombstone":{}}，不含内容。
+        if (json.has("tombstone")) return PrimaryResult.Blocked
+        // B17：errors 数组（{"errors":[...]}）等异常结构也是被拦截，不是「无视频」
+        if (json.has("errors")) return PrimaryResult.Blocked
+        val typename = json.optString("__typename", "")
+        if (typename.isNotBlank() && !typename.equals("tweet", ignoreCase = true)) {
+            return PrimaryResult.Blocked
+        }
+
+        val mainVideos = extractSyndicationVideos(json, deadline)
+            ?: return PrimaryResult.Blocked // video 对象存在但无 variants：结构异常，交备用通道
+
+        val (videos, fromQuote, textSource) = if (mainVideos.isNotEmpty()) {
+            Triple(mainVideos, false, json)
+        } else {
+            val quoted = json.optJSONObject("quoted_tweet")
+            val quotedVideos = quoted?.let { extractSyndicationVideos(it, deadline) }.orEmpty()
+            if (quotedVideos.isNotEmpty()) {
+                Triple(quotedVideos, true, quoted ?: json)
+            } else {
+                // 只有确认为正常 Tweet 结构（有 text/user 字段）才判定「确实无视频」；
+                // 其余异常结构（TweetUnavailable、空对象等）视为被拦截 → 走备用通道
+                val hasTweetShape = json.has("text") || json.has("user")
+                return if (hasTweetShape) PrimaryResult.NoVideo else PrimaryResult.Blocked
+            }
+        }
+
+        val user = json.optJSONObject("user") ?: textSource.optJSONObject("user")
+        val mainText = json.optString("text", "").trim()
+        val displayText = mainText.ifBlank { textSource.optString("text", "").trim() }.take(120)
+        return PrimaryResult.Ok(
+            ResolveResult.Success(
+                authorName = user?.optString("name", "未知用户")?.ifBlank { "未知用户" } ?: "未知用户",
+                handle = user?.optString("screen_name", "") ?: "",
+                text = displayText,
+                videos = videos,
+                fromQuote = fromQuote,
+            )
+        )
+    }
+
+    /**
+     * 从单条 Syndication 推文 JSON 提取全部视频。
+     * 返回 null 表示顶层 video 结构异常（有 video 无 variants），应走备用通道。
+     */
+    private fun extractSyndicationVideos(tweetJson: JSONObject, deadline: Long): List<ResolvedVideo>? {
+        val out = ArrayList<ResolvedVideo>()
+        val mediaDetails = tweetJson.optJSONArray("mediaDetails")
+        if (mediaDetails != null) {
+            for (i in 0 until mediaDetails.length()) {
+                val item = mediaDetails.optJSONObject(i) ?: continue
+                val type = item.optString("type", "")
+                if (!type.equals("video", ignoreCase = true) &&
+                    !type.equals("animated_gif", ignoreCase = true)
+                ) {
+                    continue
+                }
+                val videoInfo = item.optJSONObject("video_info") ?: continue
+                val variants = videoInfo.optJSONArray("variants") ?: continue
+                val qualities = parseVariants(variants, deadline)
+                if (qualities.isEmpty()) continue
+                val posterUrl = item.optString("media_url_https").takeIf { it.isNotBlank() }
+                val durationMs = videoInfo.optLong("duration_millis").takeIf { it > 0 }
+                out.add(
+                    ResolvedVideo(
+                        index = out.size,
+                        posterUrl = posterUrl,
+                        durationMs = durationMs,
+                        qualities = qualities,
+                    )
+                )
+            }
+        }
+        if (out.isNotEmpty()) return out
+
+        // 回退：老/精简响应里只有顶层 video 对象
+        val video = tweetJson.optJSONObject("video") ?: return emptyList()
+        val variants = video.optJSONArray("variants") ?: return null
+        val qualities = parseVariants(variants, deadline)
+        if (qualities.isEmpty()) return emptyList()
+        return listOf(
+            ResolvedVideo(
+                index = 0,
+                posterUrl = video.optString("poster").takeIf { it.isNotBlank() },
+                durationMs = video.optLong("durationMs").takeIf { it > 0 },
+                qualities = qualities,
+            )
+        )
+    }
+
     /** 备用通道内部结果：Found=拿到视频；NoVideo=数据完好但确实无视频；Unavailable=通道不可用 */
-    private sealed class FxtOutcome {
+    internal sealed class FxtOutcome {
         data class Found(val r: ResolveResult.Success) : FxtOutcome()
         object NoVideo : FxtOutcome()
         object Unavailable : FxtOutcome()
@@ -175,6 +251,7 @@ object XResolver {
      * 返回 null 表示该通道也不可用；「确实无视频」时返回 Failure。
      */
     private suspend fun fetchFxtwitter(tweetId: String): ResolveResult? {
+        val deadline = System.currentTimeMillis() + FALLBACK_TIMEOUT_MS
         val outcome: FxtOutcome = try {
             withTimeout(FALLBACK_TIMEOUT_MS) {
                 val url = "https://api.fxtwitter.com/status/$tweetId"
@@ -185,42 +262,7 @@ object XResolver {
                 hlsClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) return@use FxtOutcome.Unavailable
                     val text = safeRead(resp.body ?: return@use FxtOutcome.Unavailable)
-                    val json = JSONObject(text)
-                    if (json.optInt("code") != 200) return@use FxtOutcome.Unavailable
-                    val tweet = json.optJSONObject("tweet") ?: return@use FxtOutcome.Unavailable
-                    val media = tweet.optJSONObject("media") ?: return@use FxtOutcome.Unavailable
-                    val videos = media.optJSONArray("videos")
-                    if (videos == null || videos.length() == 0) {
-                        return@use FxtOutcome.NoVideo
-                    }
-                    val v = videos.getJSONObject(0)
-                    val videoUrl = v.optString("url")
-                    if (videoUrl.isBlank()) return@use FxtOutcome.Unavailable
-                    val isHls = isHlsUrl(videoUrl)
-                    val author = tweet.optJSONObject("author")
-                    FxtOutcome.Found(
-                        ResolveResult.Success(
-                            authorName = author?.optString("name") ?: "未知用户",
-                            handle = author?.optString("screen_name") ?: "",
-                            text = tweet.optString("text").take(120),
-                            posterUrl = v.optString("thumbnail_url").takeIf { it.isNotBlank() }
-                            ?: media.optString("thumbnail_url").takeIf { it.isNotBlank() },
-                            durationMs = (v.optDouble("duration") * 1000).toLong()
-                                .takeIf { it > 0 },
-                            qualities = listOf(
-                                QualityOption(
-                                    label = qualityLabel(videoUrl, 0).let {
-                                        if (isHls) "$it · HLS" else it
-                                    },
-                                    width = 0,
-                                    height = 0,
-                                    bitrateKbps = 0,
-                                    url = videoUrl,
-                                    isHls = isHls,
-                                )
-                            ),
-                        )
-                    )
+                    parseFxtwitterJson(JSONObject(text), deadline)
                 }
             }
         } catch (e: Exception) {
@@ -231,6 +273,91 @@ object XResolver {
             FxtOutcome.NoVideo -> ResolveResult.Failure("该推文没有视频")
             FxtOutcome.Unavailable -> null
         }
+    }
+
+    /**
+     * 解析 FxTwitter API 响应：支持多视频（media.videos 全部元素 + 各自 variants），
+     * 主推文无视频时自动回退解析 quote（引用推文）。
+     */
+    internal fun parseFxtwitterJson(json: JSONObject, deadline: Long): FxtOutcome {
+        if (json.optInt("code") != 200) return FxtOutcome.Unavailable
+        val tweet = json.optJSONObject("tweet") ?: return FxtOutcome.Unavailable
+
+        val mainVideos = extractFxtwitterVideos(tweet, deadline)
+        val (videos, fromQuote, textSource) = if (mainVideos.isNotEmpty()) {
+            Triple(mainVideos, false, tweet)
+        } else {
+            val quote = tweet.optJSONObject("quote")
+            val quoteVideos = quote?.let { extractFxtwitterVideos(it, deadline) }.orEmpty()
+            if (quoteVideos.isNotEmpty()) {
+                Triple(quoteVideos, true, quote ?: tweet)
+            } else {
+                return FxtOutcome.NoVideo
+            }
+        }
+
+        val author = tweet.optJSONObject("author") ?: textSource.optJSONObject("author")
+        val mainText = tweet.optString("text", "").trim()
+        val displayText = mainText.ifBlank { textSource.optString("text", "").trim() }.take(120)
+        return FxtOutcome.Found(
+            ResolveResult.Success(
+                authorName = author?.optString("name")?.ifBlank { "未知用户" } ?: "未知用户",
+                handle = author?.optString("screen_name") ?: "",
+                text = displayText,
+                videos = videos,
+                fromQuote = fromQuote,
+            )
+        )
+    }
+
+    private fun extractFxtwitterVideos(tweetObj: JSONObject, deadline: Long): List<ResolvedVideo> {
+        val media = tweetObj.optJSONObject("media") ?: return emptyList()
+        val videos = media.optJSONArray("videos") ?: return emptyList()
+        val out = ArrayList<ResolvedVideo>(videos.length())
+        for (i in 0 until videos.length()) {
+            val v = videos.optJSONObject(i) ?: continue
+            val variants = v.optJSONArray("variants")
+            val parsedQualities = if (variants != null && variants.length() > 0) {
+                parseVariants(variants, deadline)
+            } else {
+                emptyList()
+            }
+            val qualities = if (parsedQualities.isNotEmpty()) {
+                parsedQualities
+            } else {
+                val videoUrl = v.optString("url")
+                if (videoUrl.isBlank()) continue
+                val isHls = isHlsUrl(videoUrl)
+                if (isHls) {
+                    parseHlsVariants(videoUrl, deadline)
+                } else {
+                    val w = v.optInt("width", 0)
+                    val h = v.optInt("height", 0)
+                    listOf(
+                        QualityOption(
+                            label = qualityLabel(videoUrl, 0),
+                            width = w,
+                            height = h,
+                            bitrateKbps = 0,
+                            url = videoUrl,
+                            isHls = false,
+                        )
+                    )
+                }
+            }
+            val posterUrl = v.optString("thumbnail_url").takeIf { it.isNotBlank() }
+                ?: media.optString("thumbnail_url").takeIf { it.isNotBlank() }
+            val durationMs = (v.optDouble("duration", 0.0) * 1000).toLong().takeIf { it > 0 }
+            out.add(
+                ResolvedVideo(
+                    index = out.size,
+                    posterUrl = posterUrl,
+                    durationMs = durationMs,
+                    qualities = qualities,
+                )
+            )
+        }
+        return out
     }
 
     /** 安全读取响应体：避免某些代理返回的 chunked/gzip 流读不到 EOF 时无限阻塞 */
@@ -279,13 +406,36 @@ object XResolver {
                 "application/x-mpegURL" -> list.addAll(parseHlsVariants(url, deadline))
             }
         }
-        // 按分辨率（宽高积）降序，码率作次级排序；
-        // 新接口不返回 bitrate，旧排序会全部为 0 导致顺序随机，故改为按分辨率排。
-        list.sortWith(
-            compareByDescending<QualityOption> { it.width * it.height }
-                .thenByDescending { it.bitrateKbps }
-        )
-        return list
+        return dedupeAndSortQualities(list)
+    }
+
+    /**
+     * 同分辨率去重并排序：
+     * - 同一分辨率（width x height 相同）同时有 MP4 和 HLS 时，只保留 MP4（直链更稳、无合成开销）；
+     * - HLS 独有的分辨率（如长视频无 MP4，或 MP4 最高 720p 而 HLS 有 1080p）正常保留；
+     * - 若已有 MP4 选项，隐藏解析超时兜底出来的未知分辨率（0x0）通用「HLS 流」选项；
+     * - 按分辨率（宽高积）降序，同像素下 MP4 优先，再按码率降序。
+     */
+    internal fun dedupeAndSortQualities(options: List<QualityOption>): List<QualityOption> {
+        val hasMp4 = options.any { !it.isHls }
+        val mp4Dims = options
+            .filter { !it.isHls && it.width > 0 && it.height > 0 }
+            .mapTo(HashSet()) { it.width to it.height }
+
+        return options
+            .filter { q ->
+                if (!q.isHls) return@filter true
+                if (q.width > 0 && q.height > 0) {
+                    (q.width to q.height) !in mp4Dims
+                } else {
+                    !hasMp4
+                }
+            }
+            .sortedWith(
+                compareByDescending<QualityOption> { it.width * it.height }
+                    .thenBy { it.isHls }
+                    .thenByDescending { it.bitrateKbps }
+            )
     }
 
     /**

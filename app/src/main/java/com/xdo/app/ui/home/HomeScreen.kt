@@ -763,6 +763,21 @@ private fun Thumbnail(record: DownloadRecord) {
                 modifier = Modifier.size(14.dp),
             )
         }
+        // 多视频序号角标（左上角，如 1/3）
+        if (record.videoCount > 1) {
+            Text(
+                "${record.videoIndex + 1}/${record.videoCount}",
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Color.White,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(4.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(Color(0xBF000000))
+                    .padding(horizontal = 5.dp, vertical = 1.dp),
+            )
+        }
         // 右下角时长徽章
         record.durationMs?.takeIf { it > 0 }?.let { ms ->
             Text(

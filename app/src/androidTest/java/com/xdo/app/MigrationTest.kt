@@ -79,7 +79,7 @@ class MigrationTest {
             }
             val indexes = indexNames(room.openHelper.readableDatabase)
             assertTrue(indexes.containsAll(
-                listOf("index_records_tweetId", "index_records_status", "index_records_createdAt"),
+                listOf("index_records_tweetId_videoIndex", "index_records_status", "index_records_createdAt"),
             ))
         } finally {
             room.close()
@@ -101,8 +101,11 @@ class MigrationTest {
                 // 原记录没被覆盖
                 assertEquals(RecordStatus.DONE, dao.findByTweetId("100")!!.status)
 
+                assertTrue(dao.insertIfAbsent(record(tweetId = "100", videoIndex = 1, videoCount = 2)) > 0)
+                assertEquals(2, dao.findAllByTweetId("100").size)
+
                 assertTrue(dao.insertIfAbsent(record(tweetId = "101")) > 0)
-                assertEquals(2, dao.count())
+                assertEquals(3, dao.count())
             }
         } finally {
             room.close()
@@ -172,9 +175,11 @@ class MigrationTest {
             buildList { while (c.moveToNext()) add(c.getString(col)) }
         }
 
-    private fun record(tweetId: String) = DownloadRecord(
+    private fun record(tweetId: String, videoIndex: Int = 0, videoCount: Int = 1) = DownloadRecord(
         sourceUrl = "https://x.com/i/status/$tweetId",
         tweetId = tweetId,
+        videoIndex = videoIndex,
+        videoCount = videoCount,
         authorName = "",
         handle = "",
         text = "",
