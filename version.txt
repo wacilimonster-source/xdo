@@ -1,6 +1,6 @@
 {
-  "versionCode": 25,
-  "versionName": "0.4.0",
-  "updateMessage": "性能与稳定性优化：HLS 下载提速并支持断点续传（暂停/中断后接着下，不再从 0% 重下）；下载更流畅省电；合成失败自动降级并在缺音轨时明确提示；同一推文不再产生重复记录（老记录自动去重）；适配 Android 15/16。",
-  "apkUrl": "https://github.com/wacilimonster-source/xdo/releases/download/v0.4.0/xdo_v0.4.0.apk"
+  "versionCode": 26,
+  "versionName": "0.5.0",
+  "updateMessage": "支持多视频推文下载（解析页可切换选择单个或一键「全部下载（最高清）」，按需入库不留冗余记录）；支持下载引用推文（Quote）中的视频；同一分辨率同时存在 MP4 和 HLS 时只保留更稳的 MP4。",
+  "apkUrl": "https://github.com/wacilimonster-source/xdo/releases/download/v0.5.0/xdo_v0.5.0.apk"
 }
